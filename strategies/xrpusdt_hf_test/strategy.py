@@ -17,6 +17,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
 
 import websocket
@@ -43,6 +44,7 @@ WEBHOOK_SECRET = os.environ.get(
     "REXALGO_WEBHOOK_SECRET",
     "your-32-character-secret-here",
 )
+IS_RAILWAY = bool(os.environ.get("RAILWAY_ENVIRONMENT"))
 
 
 @dataclass
@@ -270,14 +272,46 @@ def scheduler_loop() -> None:
         stop_event.wait(30)
 
 
+def start_health_server() -> None:
+    """Bind Railway PORT so deploy healthchecks pass while the WS worker runs."""
+    port = int(os.environ.get("PORT", "8080"))
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            with state.lock:
+                price = state.last_price or state.last_kline_close
+            body = json.dumps(
+                {"status": "ok", "symbol": SYMBOL, "price": price or None}
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args: object) -> None:
+            return
+
+    server = HTTPServer(("0.0.0.0", port), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True, name="health").start()
+    log.info("Health server listening on 0.0.0.0:%s", port)
+
+
+def validate_config() -> None:
+    if WEBHOOK_SECRET != "your-32-character-secret-here":
+        return
+    msg = "REXALGO_WEBHOOK_SECRET env var is required (32-char strategy secret from RexAlgo)"
+    if IS_RAILWAY:
+        log.error(msg)
+        sys.exit(1)
+    log.warning(msg)
+
+
 def run() -> None:
     global ws_app
 
-    if WEBHOOK_SECRET == "your-32-character-secret-here":
-        log.warning(
-            "Set REXALGO_WEBHOOK_SECRET env var to your 32-char strategy secret"
-        )
-
+    validate_config()
+    start_health_server()
     fetch_seed_kline()
 
     scheduler = threading.Thread(target=scheduler_loop, daemon=True, name="scheduler")
